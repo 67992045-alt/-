@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elderly Care Assistant</title>
+<style>
+  body{font-family:sans-serif;max-width:760px;margin:20px auto;padding:0 12px}
+  .stage{position:relative;width:640px;max-width:100%}
+  video,canvas#overlay{width:100%;border-radius:8px}
+  canvas#overlay{position:absolute;left:0;top:0}
+  #status{font-size:1.3em;font-weight:bold;margin:10px 0 4px}
+  .good{color:#1a9e4b}.bad{color:#d92d20}.small{color:#667085;font-size:.9em}
+  button{padding:8px 14px;margin:4px 4px 4px 0;font-size:1em;cursor:pointer}
+  .box{background:#f2f4f7;padding:10px 14px;border-radius:8px;margin:10px 0}
+  input[type=number]{width:55px}
+  #act{font-size:1.2em;font-weight:bold}
+  #log{margin:6px 0 0;padding-left:18px;max-height:180px;overflow:auto}
+</style>
+</head>
+<body>
+<h2>Elderly Care Assistant (YOLO + MediaPipe + OpenCV + IoT)</h2>
+<div class="stage"><video id="video" autoplay playsinline muted></video><img id="cam" style="display:none" alt=""><canvas id="overlay"></canvas></div>
+<div id="status">กำลังโหลด...</div>
+<div id="load" class="small"></div>
+
+<div class="box">
+  <b>กำลังทำอะไรอยู่:</b> <span id="act">-</span><br>
+  <span id="info" class="small"></span>
+</div>
+
+<div class="box">
+  <b>1) สอนท่านั่ง (AI แบบ k-NN)</b><br>
+  <button id="btnGood">บันทึกท่าดี</button>
+  <button id="btnBad">บันทึกท่าไม่ดี</button>
+  <button id="btnClear">ล้างข้อมูล</button>
+  <span id="count">ท่าดี 0 | ท่าไม่ดี 0</span>
+</div>
+
+<div class="box">
+  <b>2) ตั้งค่าแจ้งเตือน (IoT)</b><br>
+  ท่าไม่ดีต่อเนื่อง <input id="badSec" type="number" value="10"> วินาที |
+  นั่งนาน <input id="sitMin" type="number" value="30"> นาที<br>
+  ไม่ขยับ <input id="stillMin" type="number" value="5"> นาที |
+  ไม่ได้ดื่มน้ำ <input id="drinkMin" type="number" value="120"> นาที<br>
+  <button id="btnTest">ส่งแจ้งเตือนทดสอบ</button>
+</div>
+
+<div class="box"><b>บันทึกเหตุการณ์</b><ul id="log"></ul></div>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.1/dist/ort.min.js"></script>
+<script async src="https://docs.opencv.org/4.8.0/opencv.js"></script>
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+// ===== ตั้งค่า =====
+const NTFY_TOPIC = "Fregi-Detection-1234"; // เปลี่ยนให้ตรงกับในแอป ntfy
+const ESP_IP = "10.147.158.18"; // IP ของ ESP32-CAM จาก Serial Monitor
+const K = 5, COOLDOWN = 60000, YOLO_MODEL = "yolov8n.onnx";
+const COCO = {0:"person",39:"bottle",41:"cup",42:"fork",43:"knife",44:"spoon",45:"bowl",63:"laptop",67:"cell phone",73:"book",76:"scissors"};
+const IDS = Object.keys(COCO).map(Number);
+const TH = {person:"คน",bottle:"ขวด",cup:"แก้ว",fork:"ส้อม",knife:"มีด",spoon:"ช้อน",bowl:"ชาม",laptop:"แล็ปท็อป","cell phone":"โทรศัพท์",book:"หนังสือ",scissors:"กรรไกร"};
+
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("overlay"), ctx = canvas.getContext("2d");
+let landmarker, session, W = 640, H = 480;
+let lastF = null, SW = 1, armsVisible = false, personPresent = false;
+const samples = [];
+
+// ===== บันทึกเหตุการณ์ + แจ้งเตือน (IoT ผ่าน ntfy) =====
+const events = [];
+function logEv(t) {
+  events.unshift(new Date().toLocaleTimeString("th-TH") + "  " + t);
+  events.length = Math.min(events.length, 20);
+  $("log").innerHTML = events.map(e => "<li>" + e + "</li>").join("");
+}
+const lastSent = {};
+async function notify(key, msg, urgent = false, cd = COOLDOWN) {
+  const now = Date.now();
+  if (lastSent[key] && now - lastSent[key] < cd) return;
+  lastSent[key] = now;
+  logEv("แจ้งเตือน: " + msg);
+  try {
+    await fetch("https://ntfy.sh/" + NTFY_TOPIC, { method: "POST", body: msg, headers: urgent ? { Priority: "urgent" } : {} });
+  } catch (e) { console.error("ntfy error", e); }
+}
+
+// ===== MediaPipe: สกัด feature (ลำตัว + แขน) =====
+function angleAt(a, b, c) {
+  const v1 = { x: a.x - b.x, y: a.y - b.y }, v2 = { x: c.x - b.x, y: c.y - b.y };
+  const m = Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y) || 1e-6;
+  return Math.acos(Math.max(-1, Math.min(1, (v1.x * v2.x + v1.y * v2.y) / m))) * 180 / Math.PI;
+}
+const visible = p => (p.visibility ?? 0) > 0.5;
+
+function extractFeatures(lm) {
+  const nose = lm[0], earL = lm[7], earR = lm[8], shL = lm[11], shR = lm[12];
+  const eL = lm[13], eR = lm[14], wL = lm[15], wR = lm[16];
+  const shMid = { x: (shL.x + shR.x) / 2, y: (shL.y + shR.y) / 2 };
+  const earMid = { x: (earL.x + earR.x) / 2, y: (earL.y + earR.y) / 2 };
+  const sw = Math.hypot(shL.x - shR.x, shL.y - shR.y) || 1e-6;
+  SW = sw;
+  const body = [sw, (shMid.y - nose.y) / sw, (shMid.y - earMid.y) / sw,
+    Math.abs(shL.y - shR.y) / sw, Math.abs(earMid.x - shMid.x) / sw];
+  armsVisible = [eL, eR, wL, wR].every(visible);
+  let arm = [0, 0, 0, 0, 0, 0];
+  if (armsVisible) {
+    const dL = Math.hypot(wL.x - nose.x, wL.y - nose.y) / sw, dR = Math.hypot(wR.x - nose.x, wR.y - nose.y) / sw;
+    arm = [angleAt(shL, eL, wL) / 180, angleAt(shR, eR, wR) / 180,
+      (wL.y - shMid.y) / sw, (wR.y - shMid.y) / sw, Math.abs(eL.x - eR.x) / sw, Math.min(dL, dR)];
+  }
+  return body.concat(arm);
+}
+
+// ===== k-NN ท่านั่ง =====
+function classify(f) {
+  const good = samples.filter(s => s.label === "good").length;
+  if (good < 3 || samples.length - good < 3) return null;
+  const nn = samples.map(s => ({ label: s.label, d: Math.hypot(...s.f.map((v, i) => v - f[i])) }))
+    .sort((a, b) => a.d - b.d).slice(0, K);
+  return nn.filter(x => x.label === "bad").length > nn.length / 2 ? "bad" : "good";
+}
+function ruleBased(f) {
+  return (f[0] > 0.45 || f[1] < 0.35 || (armsVisible && f[10] < 0.6)) ? "bad" : "good";
+}
+
+// ===== YOLO (onnxruntime-web) =====
+let dets = [], personBox = null, yBusy = false, lastY = 0;
+const yc = document.createElement("canvas"); yc.width = yc.height = 640;
+const yctx = yc.getContext("2d", { willReadFrequently: true });
+
+function iou(a, b) {
+  const x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.w, b.x + b.w), y2 = Math.min(a.y + a.h, b.y + b.h);
+  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+  return inter / (a.w * a.h + b.w * b.h - inter + 1e-6);
+}
+async function runYolo() {
+  yctx.drawImage(video, 0, 0, 640, 640);
+  const d = yctx.getImageData(0, 0, 640, 640).data, n = 640 * 640;
+  const t = new Float32Array(3 * n);
+  for (let i = 0; i < n; i++) { t[i] = d[i * 4] / 255; t[n + i] = d[i * 4 + 1] / 255; t[2 * n + i] = d[i * 4 + 2] / 255; }
+  const r = await session.run({ [session.inputNames[0]]: new ort.Tensor("float32", t, [1, 3, 640, 640]) });
+  const out = r[session.outputNames[0]].data, N = 8400, cand = [];
+  for (let i = 0; i < N; i++) {
+    let bs = 0, bc = -1;
+    for (const c of IDS) { const s = out[(4 + c) * N + i]; if (s > bs) { bs = s; bc = c; } }
+    if (bs < 0.4) continue;
+    const cx = out[i], cy = out[N + i], w = out[2 * N + i], h = out[3 * N + i];
+    cand.push({ name: COCO[bc], s: bs, x: (cx - w / 2) * W / 640, y: (cy - h / 2) * H / 640, w: w * W / 640, h: h * H / 640 });
+  }
+  cand.sort((a, b) => b.s - a.s);
+  const keep = [];
+  for (const c of cand) if (!keep.some(k => k.name === c.name && iou(k, c) > 0.5)) keep.push(c);
+  dets = keep;
+  personBox = keep.filter(o => o.name === "person").sort((a, b) => b.w * b.h - a.w * a.h)[0] || null;
+}
+
+// ===== OpenCV: ตรวจการเคลื่อนไหว (frame differencing) =====
+const sc = document.createElement("canvas"); sc.width = 160; sc.height = 120;
+const sctx = sc.getContext("2d", { willReadFrequently: true });
+let prevGray = null, kernel = null, motionPct = 0, motionBox = null, lastMot = 0;
+function motionStep() {
+  sctx.drawImage(video, 0, 0, 160, 120);
+  const src = cv.imread(sc), g = new cv.Mat();
+  cv.cvtColor(src, g, cv.COLOR_RGBA2GRAY);
+  cv.GaussianBlur(g, g, new cv.Size(5, 5), 0);
+  if (prevGray) {
+    const diff = new cv.Mat(), cs = new cv.MatVector(), hier = new cv.Mat();
+    cv.absdiff(g, prevGray, diff);
+    cv.threshold(diff, diff, 25, 255, cv.THRESH_BINARY);
+    cv.dilate(diff, diff, kernel);
+    motionPct = cv.countNonZero(diff) / (160 * 120) * 100;
+    cv.findContours(diff, cs, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+    let best = null, area = 60;
+    for (let i = 0; i < cs.size(); i++) {
+      const c = cs.get(i), a = cv.contourArea(c);
+      if (a > area) { area = a; best = cv.boundingRect(c); }
+      c.delete();
+    }
+    motionBox = best;
+    diff.delete(); cs.delete(); hier.delete(); prevGray.delete();
+  }
+  prevGray = g; src.delete();
+}
+
+// ===== วิเคราะห์กิจกรรม =====
+const near = (o, h) => {
+  const pad = 0.25 * Math.max(o.w, o.h) + 20;
+  return h.x > o.x - pad && h.x < o.x + o.w + pad && h.y > o.y - pad && h.y < o.y + o.h + pad;
+};
+function inferActivity(lm) {
+  let hands = [], mouthNear = false;
+  if (lm) {
+    [15, 16].forEach(i => { if (visible(lm[i])) hands.push({ x: lm[i].x * W, y: lm[i].y * H, nx: lm[i].x, ny: lm[i].y }); });
+    if (visible(lm[9]) && visible(lm[10])) {
+      const m = { x: (lm[9].x + lm[10].x) / 2, y: (lm[9].y + lm[10].y) / 2 };
+      mouthNear = hands.some(h => Math.hypot(h.nx - m.x, h.ny - m.y) / SW < 0.7);
+    }
+  }
+  const held = dets.filter(o => o.name !== "person" && hands.some(h => near(o, h)));
+  const has = (...n) => held.some(o => n.includes(o.name));
+  if (has("knife", "scissors")) return "ถือของมีคม (มีด/กรรไกร)";
+  if (has("cup", "bottle") && mouthNear) return "ดื่มน้ำ";
+  if (has("spoon", "fork", "bowl") && mouthNear) return "กินอาหาร";
+  if (has("cell phone")) return "ใช้โทรศัพท์";
+  if (has("book")) return "อ่านหนังสือ";
+  if (held.length) return "ถือ: " + held.map(o => TH[o.name]).join(", ");
+  if (!personPresent) return "ไม่พบคน";
+  return motionPct > 1.5 ? "เคลื่อนไหว" : "นั่ง/ยืนนิ่ง";
+}
+
+let curAct = "", candAct = "", candSince = 0;
+function setAct(a) {
+  const now = Date.now();
+  if (a !== candAct) { candAct = a; candSince = now; }
+  if (a !== curAct && now - candSince > 1500) { curAct = a; logEv("กิจกรรม: " + a); }
+  $("act").textContent = curAct || a;
+}
+
+// ===== ตัวจับเวลาและเงื่อนไขแจ้งเตือน =====
+let badSince = null, sitSince = null, absentSince = null, stillSince = null, lyingSince = null, lastDrink = Date.now();
+function analyze(lm, label) {
+  const now = Date.now();
+  setAct(inferActivity(lm));
+
+  // ล้ม: กรอบคนกว้างกว่าสูงต่อเนื่อง 3 วินาที
+  const lying = personBox && personBox.w / personBox.h > 1.2;
+  if (lying) { if (!lyingSince) lyingSince = now; } else lyingSince = null;
+  if (lyingSince && now - lyingSince > 3000) notify("fall", "🚨 ตรวจพบว่าอาจมีคนล้ม! โปรดตรวจสอบทันที", true, 30000);
+
+  // ของมีคม
+  if (curAct.includes("มีคม")) notify("sharp", "⚠️ มีการถือของมีคม (มีด/กรรไกร)", true);
+
+  // ดื่มน้ำ
+  if (curAct === "ดื่มน้ำ") lastDrink = now;
+  const drinkLim = Number($("drinkMin").value) * 60000;
+  if (now - lastDrink > drinkLim) notify("drink", "💧 ไม่ได้ดื่มน้ำนานแล้ว ควรเตือนให้ดื่มน้ำ");
+
+  // ไม่ขยับ (OpenCV motion)
+  if (personPresent && motionPct < 0.3) { if (!stillSince) stillSince = now; } else stillSince = null;
+  const stillLim = Number($("stillMin").value) * 60000;
+  if (stillSince && now - stillSince > stillLim) notify("still", "🕒 ไม่ขยับนานผิดปกติ ควรตรวจสอบ", true);
+
+  // ท่านั่ง และเวลานั่ง
+  if (personPresent) { absentSince = null; if (!sitSince) sitSince = now; }
+  else { if (!absentSince) absentSince = now; if (now - absentSince > 60000) sitSince = null; }
+  if (label === "bad") { if (!badSince) badSince = now; } else badSince = null;
+  if (badSince && now - badSince > Number($("badSec").value) * 1000) notify("bad", "⚠️ นั่งท่าไม่ดีอยู่ ปรับท่าหน่อย");
+  if (sitSince && now - sitSince > Number($("sitMin").value) * 60000) notify("sit", "🚶 นั่งนานแล้ว ลุกยืดเส้นสักหน่อย");
+
+  const m = t => t ? ((now - t) / 60000).toFixed(1) : 0;
+  $("info").textContent =
+    `เคลื่อนไหว ${motionPct.toFixed(1)}% (OpenCV) | วัตถุ: ${dets.filter(o => o.name !== "person").map(o => TH[o.name]).join(", ") || "-"}` +
+    ` | นิ่งมา ${m(stillSince)} นาที | ไม่ได้ดื่มน้ำมา ${((now - lastDrink) / 60000).toFixed(1)} นาที` +
+    ` | นั่งมา ${m(sitSince)} นาที | ท่าไม่ดี ${badSince ? Math.round((now - badSince) / 1000) : 0} วินาที` +
+    (lyingSince ? " | ⚠️ อยู่ในท่านอน/ล้ม" : "");
+}
+
+// ===== วาดผล =====
+function box(o, color, text) {
+  ctx.lineWidth = 3; ctx.strokeStyle = color; ctx.strokeRect(o.x, o.y, o.w, o.h);
+  ctx.fillStyle = color; ctx.font = "16px sans-serif"; ctx.fillText(text, o.x + 3, Math.max(14, o.y - 4));
+}
+function drawAll(lm) {
+  dets.forEach(o => box(o, o.name === "person" ? "#22c55e" : "#facc15", (TH[o.name] || o.name) + " " + o.s.toFixed(2)));
+  if (motionBox) {
+    const sx = W / 160, sy = H / 120;
+    ctx.setLineDash([6, 4]); ctx.lineWidth = 2; ctx.strokeStyle = "#d946ef";
+    ctx.strokeRect(motionBox.x * sx, motionBox.y * sy, motionBox.width * sx, motionBox.height * sy);
+    ctx.setLineDash([]);
+  }
+  if (!lm) return;
+  const px = p => [p.x * W, p.y * H];
+  ctx.fillStyle = "#00e5ff";
+  [0, 7, 8, 11, 12].forEach(i => { ctx.beginPath(); ctx.arc(...px(lm[i]), 6, 0, 7); ctx.fill(); });
+  ctx.lineWidth = 4; ctx.strokeStyle = "#ffb300"; ctx.fillStyle = "#ffb300";
+  [[11, 13, 15], [12, 14, 16]].forEach(a => {
+    if (!a.every(i => visible(lm[i]))) return;
+    ctx.beginPath(); ctx.moveTo(...px(lm[a[0]])); ctx.lineTo(...px(lm[a[1]])); ctx.lineTo(...px(lm[a[2]])); ctx.stroke();
+    [a[1], a[2]].forEach(i => { ctx.beginPath(); ctx.arc(...px(lm[i]), 6, 0, 7); ctx.fill(); });
+  });
+}
+
+// ===== วนลูปหลัก =====
+function loop() {
+  if (video.readyState >= 2) {
+    W = video.videoWidth; H = video.videoHeight;
+    if (canvas.width !== W) { canvas.width = W; canvas.height = H; }
+    ctx.clearRect(0, 0, W, H);
+    const now = Date.now();
+    if (now - lastMot > 200) { lastMot = now; motionStep(); }
+    if (!yBusy && now - lastY > 300) { yBusy = true; lastY = now; runYolo().catch(console.error).finally(() => yBusy = false); }
+
+    let lm = null;
+    const res = landmarker.detectForVideo(video, performance.now());
+    if (res.landmarks && res.landmarks.length) { lm = res.landmarks[0]; lastF = extractFeatures(lm); } else lastF = null;
+    personPresent = !!lm || !!personBox;
+
+    let label = "none";
+    if (lastF) {
+      const ai = classify(lastF);
+      label = ai ?? ruleBased(lastF);
+      $("status").textContent = "ท่านั่ง: " + (label === "good" ? "✅ ดี" : "❌ ไม่ดี") + "  [" + (ai ? "AI k-NN" : "กฎเบื้องต้น") + "]";
+      $("status").className = label === "good" ? "good" : "bad";
+    } else {
+      $("status").textContent = personPresent ? "เห็นคน แต่ไม่เห็นไหล่/ลำตัวชัด" : "ไม่พบคนในภาพ";
+      $("status").className = "";
+    }
+    drawAll(lm);
+    analyze(lm, label);
+  }
+  requestAnimationFrame(loop);
+}
+
+// ===== ปุ่ม =====
+function updateCount() {
+  const g = samples.filter(s => s.label === "good").length;
+  $("count").textContent = `ท่าดี ${g} | ท่าไม่ดี ${samples.length - g}`;
+}
+function addSample(label) { if (!lastF) return alert("ไม่พบคนในภาพ"); samples.push({ f: lastF, label }); updateCount(); }
+$("btnGood").onclick = () => addSample("good");
+$("btnBad").onclick = () => addSample("bad");
+$("btnClear").onclick = () => { samples.length = 0; updateCount(); };
+$("btnTest").onclick = () => { lastSent.test = 0; notify("test", "✅ ทดสอบ: Elderly Care Assistant เชื่อมต่อสำเร็จ"); };
+
+// ===== เริ่มระบบ =====
+const step = t => $("load").textContent = t;
+async function init() {
+  step("1/4 กำลังโหลด MediaPipe...");
+  const fileset = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  landmarker = await PoseLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task" },
+    runningMode: "VIDEO", numPoses: 1
+  });
+  step("2/4 กำลังโหลด YOLO (" + YOLO_MODEL + ")...");
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.1/dist/";
+  session = await ort.InferenceSession.create(YOLO_MODEL, { executionProviders: ["wasm"] });
+  step("3/4 กำลังโหลด OpenCV.js (ไฟล์ใหญ่ รอสักครู่)...");
+  await new Promise(r => { const t = setInterval(() => { if (window.cv && cv.Mat) { clearInterval(t); r(); } }, 200); });
+  kernel = cv.Mat.ones(3, 3, cv.CV_8U);
+  step("4/4 กำลังเชื่อมต่อ ESP32-CAM...");
+  // ดึงภาพ MJPEG จาก ESP32-CAM -> วาดลง canvas -> แปลงเป็นสตรีมวิดีโอให้ส่วนอื่นใช้ต่อ
+  const cam = $("cam");
+  cam.crossOrigin = "anonymous";
+  cam.src = "http://" + ESP_IP + ":81/stream";
+  await new Promise((res, rej) => {
+    cam.onload = res;
+    cam.onerror = () => rej(new Error("เปิดสตรีมจาก ESP32-CAM ไม่ได้ (เช็ก IP / ฮอตสปอต / ปิดแท็บอื่นที่เปิดกล้องอยู่)"));
+  });
+  const fc = document.createElement("canvas");
+  fc.width = cam.naturalWidth || 640; fc.height = cam.naturalHeight || 480;
+  const fctx = fc.getContext("2d");
+  (function pump() { fctx.drawImage(cam, 0, 0, fc.width, fc.height); requestAnimationFrame(pump); })();
+  video.srcObject = fc.captureStream(15);
+  await video.play();
+  step("พร้อมใช้งาน");
+  logEv("ระบบเริ่มทำงาน");
+  loop();
+}
+init().catch(e => { $("status").textContent = "เกิดข้อผิดพลาด: " + e.message; console.error(e); });
+</script>
+</body>
+</html>
